@@ -157,6 +157,10 @@ static ngx_int_t ngx_http_fastcgi_reinit_request(ngx_http_request_t *r);
 static ngx_int_t ngx_http_fastcgi_body_output_filter(void *data,
     ngx_chain_t *in);
 static ngx_int_t ngx_http_fastcgi_process_header(ngx_http_request_t *r);
+static ngx_uint_t ngx_http_fastcgi_test_early_hints(ngx_http_request_t *r);
+static ngx_int_t ngx_http_fastcgi_process_header_lines(ngx_http_request_t *r);
+static ngx_int_t ngx_http_fastcgi_process_early_hints(ngx_http_request_t *r,
+    ngx_http_fastcgi_ctx_t *f);
 static ngx_int_t ngx_http_fastcgi_input_filter_init(void *data);
 static ngx_int_t ngx_http_fastcgi_input_filter(ngx_event_pipe_t *p,
     ngx_buf_t *buf);
@@ -1744,14 +1748,10 @@ ngx_http_fastcgi_process_header(ngx_http_request_t *r)
     ngx_table_elt_t                *h;
     ngx_http_upstream_t            *u;
     ngx_http_fastcgi_ctx_t         *f;
-    ngx_http_upstream_header_t     *hh;
     ngx_http_fastcgi_loc_conf_t    *flcf;
     ngx_http_fastcgi_split_part_t  *part;
-    ngx_http_upstream_main_conf_t  *umcf;
 
     f = ngx_http_get_module_ctx(r, ngx_http_fastcgi_module);
-
-    umcf = ngx_http_get_module_main_conf(r, ngx_http_upstream_module);
 
     u = r->upstream;
 
@@ -2058,17 +2058,6 @@ ngx_http_fastcgi_process_header(ngx_http_request_t *r)
                     ngx_strlow(h->lowcase_key, h->key.data, h->key.len);
                 }
 
-                hh = ngx_hash_find(&umcf->headers_in_hash, h->hash,
-                                   h->lowcase_key, h->key.len);
-
-                if (hh) {
-                    rc = hh->handler(r, h, hh->offset);
-
-                    if (rc != NGX_OK) {
-                        return rc;
-                    }
-                }
-
                 ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                                "http fastcgi header: \"%V: %V\"",
                                &h->key, &h->value);
@@ -2089,36 +2078,8 @@ ngx_http_fastcgi_process_header(ngx_http_request_t *r)
                 ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                                "http fastcgi header done");
 
-                if (u->headers_in.status) {
-                    status_line = &u->headers_in.status->value;
-
-                    status = ngx_atoi(status_line->data, 3);
-
-                    if (status == NGX_ERROR) {
-                        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                                      "upstream sent invalid status \"%V\"",
-                                      status_line);
-                        return NGX_HTTP_UPSTREAM_INVALID_HEADER;
-                    }
-
-                    u->headers_in.status_n = status;
-
-                    if (status_line->len > 3) {
-                        u->headers_in.status_line = *status_line;
-                    }
-
-                } else if (u->headers_in.location) {
-                    u->headers_in.status_n = 302;
-                    ngx_str_set(&u->headers_in.status_line,
-                                "302 Moved Temporarily");
-
-                } else {
-                    u->headers_in.status_n = 200;
-                    ngx_str_set(&u->headers_in.status_line, "200 OK");
-                }
-
-                if (u->state && u->state->status == 0) {
-                    u->state->status = u->headers_in.status_n;
+                if (f->split_parts) {
+                    f->split_parts->nelts = 0;
                 }
 
                 break;
@@ -2145,6 +2106,55 @@ ngx_http_fastcgi_process_header(ngx_http_request_t *r)
         }
 
         if (rc == NGX_HTTP_PARSE_HEADER_DONE) {
+
+            /*
+             * the "Status" header line may appear anywhere in the header,
+             * so the header line handlers are called only when it is known
+             * that the header is not an early hints header
+             */
+
+            if (ngx_http_fastcgi_test_early_hints(r)) {
+                return ngx_http_fastcgi_process_early_hints(r, f);
+            }
+
+            rc = ngx_http_fastcgi_process_header_lines(r);
+
+            if (rc != NGX_OK) {
+                return rc;
+            }
+
+            if (u->headers_in.status) {
+                status_line = &u->headers_in.status->value;
+
+                status = ngx_atoi(status_line->data, 3);
+
+                if (status == NGX_ERROR) {
+                    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                                  "upstream sent invalid status \"%V\"",
+                                  status_line);
+                    return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+                }
+
+                u->headers_in.status_n = status;
+
+                if (status_line->len > 3) {
+                    u->headers_in.status_line = *status_line;
+                }
+
+            } else if (u->headers_in.location) {
+                u->headers_in.status_n = 302;
+                ngx_str_set(&u->headers_in.status_line,
+                            "302 Moved Temporarily");
+
+            } else {
+                u->headers_in.status_n = 200;
+                ngx_str_set(&u->headers_in.status_line, "200 OK");
+            }
+
+            if (u->state && u->state->status == 0) {
+                u->state->status = u->headers_in.status_n;
+            }
+
             return NGX_OK;
         }
 
@@ -2179,6 +2189,140 @@ ngx_http_fastcgi_process_header(ngx_http_request_t *r)
 
         return NGX_AGAIN;
     }
+}
+
+
+static ngx_uint_t
+ngx_http_fastcgi_test_early_hints(ngx_http_request_t *r)
+{
+    ngx_uint_t        i;
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+
+    part = &r->upstream->headers_in.headers.part;
+    h = part->elts;
+
+    for (i = 0; /* void */; i++) {
+
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+
+        if (h[i].key.len == sizeof("Status") - 1
+            && ngx_strncmp(h[i].lowcase_key, "status", sizeof("status") - 1)
+               == 0)
+        {
+            return h[i].value.len >= 3
+                   && ngx_atoi(h[i].value.data, 3) == NGX_HTTP_EARLY_HINTS;
+        }
+    }
+
+    return 0;
+}
+
+
+static ngx_int_t
+ngx_http_fastcgi_process_header_lines(ngx_http_request_t *r)
+{
+    ngx_int_t                       rc;
+    ngx_uint_t                      i;
+    ngx_list_part_t                *part;
+    ngx_table_elt_t                *h;
+    ngx_http_upstream_header_t     *hh;
+    ngx_http_upstream_main_conf_t  *umcf;
+
+    umcf = ngx_http_get_module_main_conf(r, ngx_http_upstream_module);
+
+    part = &r->upstream->headers_in.headers.part;
+    h = part->elts;
+
+    for (i = 0; /* void */; i++) {
+
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+
+        hh = ngx_hash_find(&umcf->headers_in_hash, h[i].hash,
+                           h[i].lowcase_key, h[i].key.len);
+
+        if (hh) {
+            rc = hh->handler(r, &h[i], hh->offset);
+
+            if (rc != NGX_OK) {
+                return rc;
+            }
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_fastcgi_process_early_hints(ngx_http_request_t *r,
+    ngx_http_fastcgi_ctx_t *f)
+{
+    ngx_http_upstream_t        *u;
+    ngx_http_fastcgi_header_t  *h;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "http fastcgi early hints");
+
+    u = r->upstream;
+
+    /*
+     * The early hints header is removed from the buffer by upstream, and
+     * the rest of the buffer is then parsed again, and might be stored in
+     * a cache file, from the FastCGI record start.  If the early hints
+     * header ends in the middle of a record, a record header for the rest
+     * of the record is placed over the already parsed data: there is always
+     * enough space as at least one record header and the early hints header
+     * were parsed.  The rest of the padding is skipped with an empty stderr
+     * record.
+     */
+
+    if (f->state == ngx_http_fastcgi_st_data
+        || (f->state == ngx_http_fastcgi_st_padding && f->padding))
+    {
+        u->buffer.pos -= sizeof(ngx_http_fastcgi_header_t);
+
+        h = (ngx_http_fastcgi_header_t *) u->buffer.pos;
+
+        h->version = 1;
+        h->request_id_hi = 0;
+        h->request_id_lo = 1;
+
+        if (f->state == ngx_http_fastcgi_st_data) {
+            h->type = NGX_HTTP_FASTCGI_STDOUT;
+            h->content_length_hi = (u_char) ((f->length >> 8) & 0xff);
+            h->content_length_lo = (u_char) (f->length & 0xff);
+
+        } else {
+            h->type = NGX_HTTP_FASTCGI_STDERR;
+            h->content_length_hi = 0;
+            h->content_length_lo = 0;
+        }
+
+        h->padding_length = (u_char) f->padding;
+        h->reserved = 0;
+    }
+
+    f->state = ngx_http_fastcgi_st_version;
+    f->fastcgi_stdout = 0;
+
+    return NGX_HTTP_UPSTREAM_EARLY_HINTS;
 }
 
 
@@ -2986,6 +3130,7 @@ ngx_http_fastcgi_create_loc_conf(ngx_conf_t *cf)
     conf->upstream.cyclic_temp_file = 0;
 
     conf->upstream.change_buffering = 1;
+    conf->upstream.pass_early_hints = 1;
 
     conf->catch_stderr = NGX_CONF_UNSET_PTR;
 
